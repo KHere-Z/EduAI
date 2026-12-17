@@ -78,6 +78,21 @@ public class QuestionBankServiceImpl implements QuestionBankService {
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
+    /** 题型白名单（与前端上传表单/筛选栏一致） */
+    private static final Set<String> VALID_QUESTION_TYPES = Set.of("选择题", "填空题", "计算题", "解答题");
+
+    /** 校验题型：空白视为未设置返回 null，非白名单值拒绝 */
+    private String normalizeQuestionType(String questionType) {
+        if (questionType == null || questionType.isBlank()) {
+            return null;
+        }
+        String trimmed = questionType.trim();
+        if (!VALID_QUESTION_TYPES.contains(trimmed)) {
+            throw new BusinessException(400, "题型无效，仅支持：选择题、填空题、计算题、解答题");
+        }
+        return trimmed;
+    }
+
     /** 校验当前用户是否为教师（roleType=3） */
     private void checkTeacher() {
         Long userId = StpUtil.getLoginIdAsLong();
@@ -235,7 +250,8 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         if (dto.getAnalysis() != null) q.setAnalysis(dto.getAnalysis());
         if (dto.getSolution() != null) q.setSolution(dto.getSolution());
         if (dto.getErrorType() != null) q.setErrorType(dto.getErrorType());
-        if (dto.getQuestionType() != null) q.setQuestionType(dto.getQuestionType());
+        String questionType = normalizeQuestionType(dto.getQuestionType());
+        if (questionType != null) q.setQuestionType(questionType);
         if (dto.getShared() != null) {
             // 学生错题(source=STUDENT)不可转共享，恒私有
             q.setShared("STUDENT".equals(q.getSource()) ? Boolean.FALSE : dto.getShared());
@@ -270,7 +286,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 .teacherAnalysis(dto.getTeacherAnalysis())
                 .teacherAnalysisImage(imageStorageService.persistIfBase64(dto.getTeacherAnalysisImage(), "analysis"))
                 .teacherAnalysisImageType(dto.getTeacherAnalysisImageType())
-                .questionType(dto.getQuestionType())
+                .questionType(normalizeQuestionType(dto.getQuestionType()))
                 .shared(dto.getShared() != null ? dto.getShared() : true)
                 .mastery("UNMASTERED")
                 .build();
