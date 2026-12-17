@@ -17,6 +17,12 @@ public class QuestionUploadDTO {
     @NotBlank(message = "题目内容不能为空")
     private String title;
 
+    /** 类型：NEW=新题 / WRONG=错题（为空默认 NEW） */
+    private String type;
+
+    /** 错题所属学生ID → students.id（仅 WRONG 时有意义） */
+    private Long studentId;
+
     /** 正确答案 */
     private String answer;
 

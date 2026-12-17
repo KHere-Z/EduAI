@@ -11,6 +11,12 @@ public class QuestionUpdateDTO {
     /** 题目文字 */
     private String title;
 
+    /** 类型：NEW=新题 / WRONG=错题（null/空白=不修改） */
+    private String type;
+
+    /** 错题所属学生ID → students.id（仅 WRONG 时有意义） */
+    private Long studentId;
+
     /** 正确答案 */
     private String answer;
 

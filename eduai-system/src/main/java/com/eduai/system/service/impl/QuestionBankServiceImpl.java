@@ -93,6 +93,28 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         return trimmed;
     }
 
+    /** 合法题目类型（来源）：NEW=新题 / WRONG=错题 */
+    private static final Set<String> VALID_TYPES = Set.of("NEW", "WRONG");
+
+    /** 校验题目类型：空白视为未传返回 null，非白名单值拒绝 */
+    private String normalizeType(String type) {
+        if (type == null || type.isBlank()) {
+            return null;
+        }
+        String trimmed = type.trim();
+        if (!VALID_TYPES.contains(trimmed)) {
+            throw new BusinessException(400, "来源无效，仅支持：NEW、WRONG");
+        }
+        return trimmed;
+    }
+
+    /** 校验学生与当前老师存在绑定关系（UID 关联写入 teacher_student） */
+    private void checkStudentBoundToTeacher(Long teacherId, Long studentId) {
+        if (teacherStudentRepository.findByTeacherIdAndStudentId(teacherId, studentId).isEmpty()) {
+            throw new BusinessException(400, "该学生未与当前老师绑定");
+        }
+    }
+
     /** 校验当前用户是否为教师（roleType=3） */
     private void checkTeacher() {
         Long userId = StpUtil.getLoginIdAsLong();
@@ -252,6 +274,24 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         if (dto.getErrorType() != null) q.setErrorType(dto.getErrorType());
         String questionType = normalizeQuestionType(dto.getQuestionType());
         if (questionType != null) q.setQuestionType(questionType);
+        // 题目类型（新题/错题）与错题所属学生：学生错题归属由学生端决定，老师端不可改
+        if (!"STUDENT".equals(q.getSource()) && (dto.getType() != null || dto.getStudentId() != null)) {
+            String dtoType = normalizeType(dto.getType());
+            String finalType = dtoType != null ? dtoType : (q.getType() != null ? q.getType() : "NEW");
+            if ("WRONG".equals(finalType)) {
+                Long targetStudentId = dto.getStudentId() != null ? dto.getStudentId() : q.getStudentId();
+                if (targetStudentId == null) {
+                    throw new BusinessException(400, "错题必须指定学生");
+                }
+                checkStudentBoundToTeacher(teacherId, targetStudentId);
+                q.setType("WRONG");
+                q.setStudentId(targetStudentId);
+            } else {
+                // 改回新题时必须清掉旧学生归属，避免「学生(仅错题)」筛选挂到不该有的 studentId
+                q.setType("NEW");
+                q.setStudentId(null);
+            }
+        }
         if (dto.getShared() != null) {
             // 学生错题(source=STUDENT)不可转共享，恒私有
             q.setShared("STUDENT".equals(q.getSource()) ? Boolean.FALSE : dto.getShared());
@@ -269,9 +309,21 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         checkTeacher();
         Long teacherId = getCurrentUserId();
 
+        String type = normalizeType(dto.getType());
+        if (type == null) type = "NEW";
+        Long studentId = null;
+        if ("WRONG".equals(type)) {
+            if (dto.getStudentId() == null) {
+                throw new BusinessException(400, "错题必须指定学生");
+            }
+            checkStudentBoundToTeacher(teacherId, dto.getStudentId());
+            studentId = dto.getStudentId();
+        }
+
         Question q = Question.builder()
                 .subject(dto.getSubject())
-                .type("NEW")
+                .type(type)
+                .studentId(studentId)
                 .source("TEACHER")
                 .teacherId(teacherId)
                 .title(dto.getTitle())
@@ -293,7 +345,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
 
         q = questionRepository.save(q);
         replaceKnowledgePointLinks(q.getId(), dto.getKnowledgePointIds());
-        log.info("教师{} 上传新题: id={}, subject={}, title={}", teacherId, q.getId(), q.getSubject(),
+        log.info("教师{} 上传题目: id={}, type={}, subject={}, title={}", teacherId, q.getId(), q.getType(), q.getSubject(),
                 q.getTitle().length() > 30 ? q.getTitle().substring(0, 30) + "..." : q.getTitle());
 
         // 查询老师名称
@@ -301,8 +353,15 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 .map(u -> Map.of(teacherId, u.getRealName() != null ? u.getRealName() : u.getUsername()))
                 .orElse(Collections.emptyMap());
 
+        // 错题回填学生姓名
+        Map<Long, String> studentNameMap = studentId != null
+                ? studentRepository.findById(studentId)
+                        .map(s -> Map.of(s.getId(), s.getName()))
+                        .orElse(Collections.emptyMap())
+                : Collections.emptyMap();
+
         Map<Long, String> kpNameMap = resolveKpNameMap(List.of(q));
-        return toVO(q, Collections.emptyMap(), teacherNameMap, kpNameMap);
+        return toVO(q, studentNameMap, teacherNameMap, kpNameMap);
     }
 
     @Override
