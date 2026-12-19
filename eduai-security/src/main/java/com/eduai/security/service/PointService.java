@@ -35,4 +35,18 @@ public interface PointService {
      * 已有有效会员时顺延到期时间，不覆盖原方案。
      */
     void grantTrialMembership(Long userId, int days);
+
+    /**
+     * 管理员按天发放/续期会员（不赠送点数）。
+     * <p>
+     * 与 {@link #grantTrialMembership} 共用同一实现：已有有效会员则顺延到期时间，
+     * 否则按唯一键原地重置或新建。{@code plan} 使用不可购买的方案代码（如 {@code trial}/{@code admin}）。
+     */
+    void grantMembershipDays(Long userId, int days, String plan);
+
+    /**
+     * 管理员设置用户智学点（绝对值），行锁防并发覆盖，并记录一条 {@code admin} 类型的点数流水。
+     * 余额无变化时不写流水。
+     */
+    void adminAdjustPoints(Long userId, int targetPoints, String note);
 }

@@ -55,10 +55,22 @@ public class PointServiceImpl implements PointService {
     /** 体验会员的展示名（{@code MembershipVO.plan} 对外返回的是这个，不是方案代码） */
     private static final String TRIAL_PLAN_NAME = "体验会员";
 
-    /** 方案展示信息（含不可购买的 trial） */
+    /**
+     * 管理员按天赠送会员的方案代码。同样**不放进 PLANS**（不可购买），
+     * 否则 activateMembership 会接受它。
+     */
+    private static final String ADMIN_PLAN = "admin";
+
+    /** 管理员赠送会员的展示名 */
+    private static final String ADMIN_PLAN_NAME = "管理员赠送会员";
+
+    /** 方案展示信息（含不可购买的 trial/admin） */
     private static PlanConfig planConfigOf(String plan) {
         if (TRIAL_PLAN.equals(plan)) {
             return new PlanConfig(TRIAL_PLAN_NAME, 0);
+        }
+        if (ADMIN_PLAN.equals(plan)) {
+            return new PlanConfig(ADMIN_PLAN_NAME, 0);
         }
         return PLANS.getOrDefault(plan, new PlanConfig("未知", 0));
     }
@@ -197,6 +209,14 @@ public class PointServiceImpl implements PointService {
             m.setPlan(plan);
             m.setUpdatedAt(now);
             membershipRepository.save(m);
+        } else if (m != null) {
+            // 原记录已过期/失效：按唯一键原地重置，不能新建（user_id 唯一约束）
+            m.setPlan(plan);
+            m.setStartedAt(now);
+            m.setExpiresAt(now.plusMonths(planMonths(plan)));
+            m.setStatus("active");
+            m.setUpdatedAt(now);
+            membershipRepository.save(m);
         } else {
             // 新开通
             LocalDateTime expires = now.plusMonths(planMonths(plan));
@@ -222,6 +242,18 @@ public class PointServiceImpl implements PointService {
         if (days <= 0) {
             throw new BusinessException(400, "体验天数必须大于 0");
         }
+        // 刻意不 charge 点数：注册赠送的点数是一笔独立流水，由调用方另行发放
+        grantMembershipDays(userId, days, TRIAL_PLAN);
+    }
+
+    @Override
+    @Transactional
+    public void grantMembershipDays(Long userId, int days, String plan) {
+        if (days <= 0) {
+            throw new BusinessException(400, "会员期限至少 1 天");
+        }
+        userRepository.findById(userId)
+                .orElseThrow(() -> new BusinessException(404, "用户不存在"));
         LocalDateTime now = LocalDateTime.now();
 
         // membership.user_id 上有唯一约束，故必须「有则顺延、无则插入」，不能无脑 insert
@@ -229,15 +261,23 @@ public class PointServiceImpl implements PointService {
 
         if (m != null && "active".equals(m.getStatus())
                 && m.getExpiresAt() != null && m.getExpiresAt().isAfter(now)) {
-            // 已有有效会员（如先付费后补发）→ 只顺延到期时间，不覆盖原方案
+            // 已有有效会员 → 只顺延到期时间，不覆盖原方案
             m.setExpiresAt(m.getExpiresAt().plusDays(days));
             m.setUpdatedAt(now);
             membershipRepository.save(m);
+        } else if (m != null) {
+            // 原记录已过期/失效（status 可能仍是 active）→ 原地重置，避免撞 user_id 唯一约束
+            m.setPlan(plan);
+            m.setStartedAt(now);
+            m.setExpiresAt(now.plusDays(days));
+            m.setStatus("active");
+            m.setUpdatedAt(now);
+            membershipRepository.save(m);
         } else {
-            // 无会员，或原记录已过期 → 新建（过期记录的 status 可能仍是 active，此处一并覆盖）
+            // 无会员 → 新建
             m = Membership.builder()
                     .userId(userId)
-                    .plan(TRIAL_PLAN)
+                    .plan(plan)
                     .startedAt(now)
                     .expiresAt(now.plusDays(days))
                     .status("active")
@@ -245,8 +285,38 @@ public class PointServiceImpl implements PointService {
             membershipRepository.save(m);
         }
 
-        // 刻意不 charge 点数：注册赠送的点数是一笔独立流水，由调用方另行发放
-        log.info("体验会员发放: userId={} days={} expiresAt={}", userId, days, m.getExpiresAt());
+        log.info("会员发放: userId={} days={} plan={} expiresAt={}", userId, days, plan, m.getExpiresAt());
+    }
+
+    @Override
+    @Transactional
+    public void adminAdjustPoints(Long userId, int targetPoints, String note) {
+        // 行锁防并发覆盖（与 consume 同一把锁）
+        User user = userRepository.findByIdForUpdate(userId)
+                .orElseThrow(() -> new BusinessException(404, "用户不存在"));
+
+        int before = user.getPoints() != null ? user.getPoints() : 0;
+        if (before == targetPoints) {
+            log.info("管理员调整智学点无变化: userId={} points={}", userId, targetPoints);
+            return;
+        }
+        int delta = targetPoints - before;
+        user.setPoints(targetPoints);
+        userRepository.save(user);
+
+        String description = "管理员调整智学点：" + before + " → " + targetPoints;
+        if (note != null && !note.isBlank()) {
+            description = description + "（" + note.trim() + "）";
+        }
+        transactionRepository.save(PointTransaction.builder()
+                .userId(userId)
+                .amount(delta)
+                .type("admin")
+                .description(description)
+                .balanceAfter(targetPoints)
+                .build());
+
+        log.info("管理员调整智学点: userId={} before={} after={}", userId, before, targetPoints);
     }
 
     /** 获取会员折扣（非会员返回 1.0） */

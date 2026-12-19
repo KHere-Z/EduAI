@@ -251,7 +251,13 @@ public class AuthServiceImpl implements AuthService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new BusinessException("用户不存在"));
 
-        if (req.getNickname() != null) user.setNickname(req.getNickname());
+        if (req.getNickname() != null) {
+            String nickname = req.getNickname().trim();
+            if (nickname.length() > 50) {
+                throw new BusinessException(400, "昵称不能超过50个字符");
+            }
+            user.setNickname(nickname.isEmpty() ? null : nickname);
+        }
         if (req.getAvatar() != null) user.setAvatar(req.getAvatar());
         if (req.getBio() != null) user.setBio(req.getBio());
         if (req.getRealName() != null) user.setRealName(req.getRealName());

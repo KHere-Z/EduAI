@@ -5,13 +5,16 @@ import com.eduai.ai.config.DeepSeekConfig;
 import com.eduai.common.BusinessException;
 import com.eduai.common.service.MetricService;
 import com.eduai.common.util.PasswordUtil;
+import com.eduai.security.entity.Membership;
 import com.eduai.security.entity.Organization;
 import com.eduai.security.entity.Teacher;
 import com.eduai.security.entity.User;
 import com.eduai.security.enums.RoleEnum;
+import com.eduai.security.repository.MembershipRepository;
 import com.eduai.security.repository.OrganizationRepository;
 import com.eduai.security.repository.TeacherRepository;
 import com.eduai.security.repository.UserRepository;
+import com.eduai.security.service.PointService;
 import com.eduai.security.service.impl.AuthServiceImpl;
 import com.eduai.system.dto.AdminSettingsDTO;
 import com.eduai.system.dto.AdminStudentDTO;
@@ -58,6 +61,8 @@ public class AdminServiceImpl implements AdminService {
     private final DeepSeekConfig deepSeekConfig;
     private final QuestionRepository questionRepository;
     private final MetricService metricService;
+    private final MembershipRepository membershipRepository;
+    private final PointService pointService;
 
     /**
      * 活跃用户（日活/月活）口径限定的角色：学生 + 老师。
@@ -131,13 +136,33 @@ public class AdminServiceImpl implements AdminService {
                     .collect(Collectors.toMap(Teacher::getUserId, t -> t));
         }
 
+        // 批量查询学生登录账号（用于列表展示账号/昵称）
+        Set<Long> studentUserIds = studentPage.getContent().stream()
+                .map(Student::getUserId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, User> studentUserMap = studentUserIds.isEmpty()
+                ? Collections.emptyMap()
+                : userRepository.findAllById(studentUserIds).stream()
+                        .collect(Collectors.toMap(User::getId, u -> u));
+
+        // 批量查询学生登录账号的会员记录
+        Map<Long, Membership> membershipMap = studentUserIds.isEmpty()
+                ? Collections.emptyMap()
+                : membershipRepository.findByUserIdIn(studentUserIds).stream()
+                        .collect(Collectors.toMap(Membership::getUserId, m -> m, (a, b) -> a));
+
         final Map<Long, List<TeacherStudent>> finalTsMap = tsMap;
         final Map<Long, String> finalTeacherNameMap = teacherNameMap;
         final Map<Long, Teacher> finalTeacherMap = teacherMap;
+        final Map<Long, User> finalStudentUserMap = studentUserMap;
+        final Map<Long, Membership> finalMembershipMap = membershipMap;
 
         List<AdminStudentVO> list = studentPage.getContent().stream()
                 .map(s -> toAdminStudentVO(s, finalTsMap.getOrDefault(s.getId(), List.of()),
-                        finalTeacherNameMap, finalTeacherMap))
+                        finalTeacherNameMap, finalTeacherMap,
+                        s.getUserId() != null ? finalStudentUserMap.get(s.getUserId()) : null,
+                        s.getUserId() != null ? finalMembershipMap.get(s.getUserId()) : null))
                 .collect(Collectors.toList());
 
         return AdminStudentPageVO.builder()
@@ -167,15 +192,17 @@ public class AdminServiceImpl implements AdminService {
                 });
 
         // 如果传了 username，同时创建学生用户账号（roleType=4）
+        User studentUser = null;
         if (dto.getUsername() != null && !dto.getUsername().isBlank()) {
             if (userRepository.existsByUsername(dto.getUsername())) {
                 throw new BusinessException("用户名 " + dto.getUsername() + " 已存在");
             }
-            User studentUser = User.builder()
+            studentUser = User.builder()
                     .uid(AuthServiceImpl.generateUid())
                     .username(dto.getUsername())
                     .password(PasswordUtil.encode(dto.getPassword() != null ? dto.getPassword() : "123456"))
                     .realName(dto.getName())
+                    .nickname(normalizeNickname(dto.getNickname()))
                     .phone(dto.getContact())
                     .roleType(4)
                     .status(1)
@@ -184,6 +211,8 @@ public class AdminServiceImpl implements AdminService {
             student.setUserId(studentUser.getId());
             studentRepository.save(student);
             log.info("管理员{} 为学生{}创建用户账号: username={}", getCurrentUserId(), student.getId(), dto.getUsername());
+        } else if (student.getUserId() != null) {
+            studentUser = userRepository.findById(student.getUserId()).orElse(null);
         }
 
         // 遍历 teacherIds，为每个老师创建 teacher_student 记录
@@ -219,7 +248,10 @@ public class AdminServiceImpl implements AdminService {
                 .filter(t -> allTeacherIds.contains(t.getUserId()))
                 .collect(Collectors.toMap(Teacher::getUserId, t -> t));
 
-        return toAdminStudentVO(student, tsList, teacherNameMap, teacherMap);
+        Membership membership = studentUser != null
+                ? membershipRepository.findByUserId(studentUser.getId()).orElse(null)
+                : null;
+        return toAdminStudentVO(student, tsList, teacherNameMap, teacherMap, studentUser, membership);
     }
 
     @Override
@@ -240,6 +272,49 @@ public class AdminServiceImpl implements AdminService {
         student.setGrade(dto.getGrade());
         student.setSchool(dto.getSchool());
         studentRepository.save(student);
+
+        // 同步关联登录账号（users）：姓名/昵称/用户名/密码
+        User studentUser = null;
+        boolean hasUsername = dto.getUsername() != null && !dto.getUsername().isBlank();
+        boolean hasPassword = dto.getPassword() != null && !dto.getPassword().isBlank();
+        if (student.getUserId() != null) {
+            studentUser = userRepository.findById(student.getUserId()).orElse(null);
+            if (studentUser != null) {
+                if (dto.getName() != null) studentUser.setRealName(dto.getName());
+                if (dto.getNickname() != null) studentUser.setNickname(normalizeNickname(dto.getNickname()));
+                if (hasUsername && !dto.getUsername().equals(studentUser.getUsername())) {
+                    if (userRepository.existsByUsername(dto.getUsername())) {
+                        throw new BusinessException(400, "用户名已存在");
+                    }
+                    studentUser.setUsername(dto.getUsername());
+                }
+                if (hasPassword) {
+                    studentUser.setPassword(PasswordUtil.encode(dto.getPassword()));
+                }
+                studentUser = userRepository.save(studentUser);
+            }
+        } else if (hasUsername && hasPassword) {
+            // 存量手工档案没有登录账号：补建 roleType=4 用户并回写 student.userId
+            if (userRepository.existsByUsername(dto.getUsername())) {
+                throw new BusinessException(400, "用户名已存在");
+            }
+            studentUser = User.builder()
+                    .uid(AuthServiceImpl.generateUid())
+                    .username(dto.getUsername())
+                    .password(PasswordUtil.encode(dto.getPassword()))
+                    .realName(dto.getName())
+                    .nickname(normalizeNickname(dto.getNickname()))
+                    .phone(dto.getContact())
+                    .roleType(4)
+                    .status(1)
+                    .build();
+            studentUser = userRepository.save(studentUser);
+            student.setUserId(studentUser.getId());
+            studentRepository.save(student);
+            log.info("管理员{} 为学生{}补建用户账号: username={}", getCurrentUserId(), student.getId(), dto.getUsername());
+        } else if (hasPassword || hasUsername) {
+            throw new BusinessException(400, "该学生还没有登录账号，请同时填写账号和密码");
+        }
 
         // 处理 teacherIds：先删旧的 teacher_student WHERE student_id=?，再插入新的
         if (dto.getTeacherIds() != null) {
@@ -271,7 +346,10 @@ public class AdminServiceImpl implements AdminService {
                 .collect(Collectors.toMap(Teacher::getUserId, t -> t));
 
         log.info("管理员{} 更新学生: id={}, teacherIds={}", getCurrentUserId(), id, dto.getTeacherIds());
-        return toAdminStudentVO(student, tsList, teacherNameMap, teacherMap);
+        Membership membership = studentUser != null
+                ? membershipRepository.findByUserId(studentUser.getId()).orElse(null)
+                : null;
+        return toAdminStudentVO(student, tsList, teacherNameMap, teacherMap, studentUser, membership);
     }
 
     @Override
@@ -330,6 +408,9 @@ public class AdminServiceImpl implements AdminService {
                 .filter(t -> userIds.contains(t.getUserId()))
                 .collect(Collectors.toMap(Teacher::getUserId, t -> t));
 
+        // 批量查询会员记录
+        Map<Long, Membership> teacherMembershipMap = membershipsByUser(userIds);
+
         // 批量查询机构名称
         Set<Long> orgIds = teacherMap.values().stream()
                 .map(Teacher::getOrgId)
@@ -351,6 +432,8 @@ public class AdminServiceImpl implements AdminService {
 
                     List<String> subjects = t != null ? parseSubjectIds(t.getSubjectIds()) : List.of();
                     String orgName = (t != null && t.getOrgId() != null) ? orgNameMap.getOrDefault(t.getOrgId(), "") : "";
+                    Membership membership = teacherMembershipMap.get(u.getId());
+                    boolean membershipActive = isMembershipActive(membership);
 
                     return AdminTeacherVO.builder()
                             .id(t != null ? t.getId() : null)
@@ -366,6 +449,9 @@ public class AdminServiceImpl implements AdminService {
                             .status(u.getStatus())
                             .studentCount(studentCount)
                             .totalHours(totalHours)
+                            .points(userPointsOf(u))
+                            .membershipActive(membershipActive)
+                            .membershipExpiresAt(membershipActive ? membership.getExpiresAt() : null)
                             .build();
                 })
                 .collect(Collectors.toList());
@@ -912,11 +998,38 @@ public class AdminServiceImpl implements AdminService {
         };
     }
 
-    /** Student → AdminStudentVO（含教师关系） */
+    /** 昵称规范化：trim 后空串存 null */
+    private String normalizeNickname(String nickname) {
+        if (nickname == null) return null;
+        String trimmed = nickname.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /** 智学点余额（users.points 非空默认 0） */
+    private Integer userPointsOf(User user) {
+        return user != null && user.getPoints() != null ? user.getPoints() : 0;
+    }
+
+    /** 会员是否有效：与 PointServiceImpl.getMembership 同口径 */
+    private boolean isMembershipActive(Membership m) {
+        return m != null && "active".equals(m.getStatus())
+                && m.getExpiresAt() != null && m.getExpiresAt().isAfter(LocalDateTime.now());
+    }
+
+    /** 批量查会员记录：userId → Membership */
+    private Map<Long, Membership> membershipsByUser(Collection<Long> userIds) {
+        if (userIds == null || userIds.isEmpty()) return Collections.emptyMap();
+        return membershipRepository.findByUserIdIn(userIds).stream()
+                .collect(Collectors.toMap(Membership::getUserId, m -> m, (a, b) -> a));
+    }
+
+    /** Student → AdminStudentVO（含教师关系与登录账号信息） */
     private AdminStudentVO toAdminStudentVO(Student student,
                                             List<TeacherStudent> tsList,
                                             Map<Long, String> teacherNameMap,
-                                            Map<Long, Teacher> teacherMap) {
+                                            Map<Long, Teacher> teacherMap,
+                                            User studentUser,
+                                            Membership membership) {
         List<AdminStudentVO.TeacherRelation> relations = tsList.stream()
                 .map(ts -> {
                     Teacher t = teacherMap.get(ts.getTeacherId());
@@ -937,9 +1050,16 @@ public class AdminServiceImpl implements AdminService {
                 })
                 .collect(Collectors.toList());
 
+        boolean membershipActive = isMembershipActive(membership);
         return AdminStudentVO.builder()
                 .id(student.getId())
                 .name(student.getName())
+                .userId(student.getUserId())
+                .username(studentUser != null ? studentUser.getUsername() : null)
+                .nickname(studentUser != null ? studentUser.getNickname() : null)
+                .points(userPointsOf(studentUser))
+                .membershipActive(membershipActive)
+                .membershipExpiresAt(membershipActive ? membership.getExpiresAt() : null)
                 .gender(student.getGender())
                 .contact(student.getContact())
                 .grade(student.getGrade())
@@ -962,6 +1082,8 @@ public class AdminServiceImpl implements AdminService {
                     .map(org -> org.getName())
                     .orElse("");
         }
+        Membership membership = membershipRepository.findByUserId(user.getId()).orElse(null);
+        boolean membershipActive = isMembershipActive(membership);
 
         return AdminTeacherVO.builder()
                 .id(teacher != null ? teacher.getId() : null)
@@ -977,7 +1099,35 @@ public class AdminServiceImpl implements AdminService {
                 .status(user.getStatus())
                 .studentCount(studentCount)
                 .totalHours(totalHours)
+                .points(userPointsOf(user))
+                .membershipActive(membershipActive)
+                .membershipExpiresAt(membershipActive ? membership.getExpiresAt() : null)
                 .build();
+    }
+
+    // ==================== 用户点数/会员 ====================
+
+    @Override
+    @Transactional
+    public void setUserPoints(Long userId, Integer points) {
+        checkAdmin();
+        if (points == null || points < 0 || points > 99999999) {
+            throw new BusinessException(400, "智学点必须在 0 ~ 99999999 之间");
+        }
+        pointService.adminAdjustPoints(userId, points, null);
+    }
+
+    @Override
+    @Transactional
+    public void grantUserMembership(Long userId, Integer days) {
+        checkAdmin();
+        if (days == null || days < 1) {
+            throw new BusinessException(400, "会员期限至少 1 天");
+        }
+        if (days > 3650) {
+            throw new BusinessException(400, "会员期限不能超过 3650 天");
+        }
+        pointService.grantMembershipDays(userId, days, "admin");
     }
 
     /**
