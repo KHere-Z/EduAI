@@ -1,5 +1,6 @@
 package com.eduai.system.controller;
 
+import com.eduai.common.annotation.RequireMembership;
 import com.eduai.system.service.ExamPaperService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -19,8 +20,9 @@ public class TeacherExamBuilderController {
 
     private final ExamPaperService examPaperService;
 
-    /** 导出 PDF 试卷 */
+    /** 导出 PDF 试卷 —— 会员专享 */
     @PostMapping("/export-pdf")
+    @RequireMembership
     public ResponseEntity<byte[]> exportPdf(@RequestBody Map<String, Object> body) {
         log.info("POST /api/v1/teacher/exam-builder/export-pdf title={}",
                 body.getOrDefault("title", ""));

@@ -429,7 +429,6 @@ public class ExamPaperServiceImpl implements ExamPaperService {
                   body { font-family: "Noto Sans CJK SC","SimSun","PingFang SC","Microsoft YaHei",sans-serif;
                          font-size: 12pt; line-height: 2; color: #333; }
                   .main-title { text-align: center; font-size: 20pt; font-weight: bold; margin-bottom: 8px; }
-                  .info-line { text-align: center; font-size: 11pt; color: #666; margin-bottom: 24px; }
                   .section-title { font-size: 14pt; font-weight: bold; margin: 18px 0 10px 0;
                                    border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
                   .question { margin: 10px 0; padding-left: 12px; }
@@ -439,6 +438,8 @@ public class ExamPaperServiceImpl implements ExamPaperService {
                 </style></head><body>
                 """);
 
+        // 全卷连续题号：优先使用前端 payload 的 number，缺失时全局递增兜底
+        int questionNo = 0;
         for (int pi = 0; pi < pages.size(); pi++) {
             Map<String, Object> page = pages.get(pi);
 
@@ -449,15 +450,13 @@ public class ExamPaperServiceImpl implements ExamPaperService {
             // 试卷标题（仅第一页）
             if (pi == 0) {
                 html.append("<div class=\"main-title\">").append(escapeHtml(title)).append("</div>\n");
-                html.append("<div class=\"info-line\">")
-                        .append("姓名：________  班级：________  得分：________")
-                        .append("</div>\n");
             }
 
             // 板块
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> sections =
                     (List<Map<String, Object>>) page.get("sections");
+            if (sections == null) continue;
 
             for (Map<String, Object> section : sections) {
                 String secTitle = (String) section.get("title");
@@ -467,16 +466,28 @@ public class ExamPaperServiceImpl implements ExamPaperService {
 
                 if (questions == null || questions.isEmpty()) continue;
 
-                html.append("<div class=\"section-title\">")
-                        .append(escapeHtml(secTitle)).append("</div>\n");
+                // 板块跨页延续时前端会把续页的 title 传空串，空标题不渲染标题横线
+                if (secTitle != null && !secTitle.isBlank()) {
+                    html.append("<div class=\"section-title\">")
+                            .append(escapeHtml(secTitle)).append("</div>\n");
+                }
 
                 for (int qi = 0; qi < questions.size(); qi++) {
                     Map<String, Object> qData = questions.get(qi);
                     String qTitle = (String) qData.get("title");
                     if (qTitle == null || qTitle.isBlank()) continue;
 
+                    Object numObj = qData.get("number");
+                    int no;
+                    if (numObj instanceof Number n) {
+                        no = n.intValue();
+                        questionNo = no;
+                    } else {
+                        no = ++questionNo;
+                    }
+
                     html.append("<div class=\"question\">");
-                    html.append("<b>").append(qi + 1).append(".</b> ");
+                    html.append("<b>").append(no).append(".</b> ");
                     renderQuestionText(html, qTitle);
                     html.append("</div>\n");
 
