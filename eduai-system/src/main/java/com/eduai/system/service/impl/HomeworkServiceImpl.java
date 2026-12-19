@@ -322,7 +322,7 @@ public class HomeworkServiceImpl implements HomeworkService {
     /**
      * 把「分隔符拼接的多图字符串」逐段过一遍 {@link ImageStorageService#persistIfBase64}，
      * 让 base64 data URL 落盘成 URL 后再入库 —— 与题库（{@code QuestionBankServiceImpl} 的
-     * uploadQuestion / updateQuestion / gradeQuestion / addWrongQuestion / saveAnswer）同一口径。
+     * uploadQuestion / updateQuestion / addWrongQuestion）同一口径。
      * <p>
      * <b>为什么必须做</b>：homework / homework_submissions 的图片列是 {@code TEXT}(64KB)，
      * 而题库三列是 {@code MEDIUMTEXT}。学生端压 1024px/JPEG 0.7（{@code Homework.vue:148}）、
@@ -338,12 +338,7 @@ public class HomeworkServiceImpl implements HomeworkService {
      * 全段都不含 base64 时直接返回原值，不产生额外开销（已落盘的 URL 会被原样带回重发）。
      */
     private String persistImages(String joined, String delimiter, String subDir) {
-        if (joined == null || joined.isBlank() || !joined.contains("data:image/")) {
-            return joined;
-        }
-        return Arrays.stream(joined.split(Pattern.quote(delimiter), -1))
-                .map(v -> imageStorageService.persistIfBase64(v, subDir))
-                .collect(Collectors.joining(delimiter));
+        return imageStorageService.persistImages(joined, delimiter, subDir);
     }
 
     private HomeworkVO toVO(Homework hw) {

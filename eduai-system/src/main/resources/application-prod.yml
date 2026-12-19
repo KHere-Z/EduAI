@@ -4,7 +4,7 @@
 spring:
   datasource:
     hikari:
-      # 支持 100~500 用户并发 AI：批改(gradeQuestion)在 AI 调用期间长占连接，需放大。
+      # 支持 100~500 用户并发 AI：AI 调用期间长占连接，需放大。
       # 上限受 MySQL max_connections 约束（默认 151），超过需同步调大 MySQL。
       maximum-pool-size: 200
       minimum-idle: 20

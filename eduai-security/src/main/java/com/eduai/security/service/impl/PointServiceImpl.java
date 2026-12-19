@@ -79,7 +79,6 @@ public class PointServiceImpl implements PointService {
     public static final int COST_AI_CHAT = 3;
     public static final int COST_AI_WRONG_ANALYSIS = 3;
     public static final int COST_AI_EXAM_ANALYSIS = 5;
-    public static final int COST_AI_QUESTION_GRADE = 5;
     public static final int COST_AI_ANIMATION = 6;
 
     @Override
