@@ -4,6 +4,8 @@ import com.eduai.common.Result;
 import com.eduai.system.dto.AdminSettingsDTO;
 import com.eduai.system.dto.AdminStudentDTO;
 import com.eduai.system.dto.AdminTeacherDTO;
+import com.eduai.system.dto.AdminUserMembershipDTO;
+import com.eduai.system.dto.AdminUserPointsDTO;
 import com.eduai.system.dto.AiModelDTO;
 import com.eduai.system.entity.AiConfig;
 import com.eduai.system.service.AdminService;
@@ -122,6 +124,28 @@ public class AdminController {
     public Result<Void> deleteTeacher(@PathVariable Long userId) {
         log.info("DELETE /api/v1/admin/teachers/{}", userId);
         adminService.deleteTeacher(userId);
+        return Result.ok();
+    }
+
+    // ==================== 用户点数/会员 ====================
+
+    /**
+     * 设置用户智学点（绝对值）
+     */
+    @PutMapping("/users/{userId}/points")
+    public Result<Void> setUserPoints(@PathVariable Long userId, @RequestBody AdminUserPointsDTO dto) {
+        log.info("PUT /api/v1/admin/users/{}/points body={}", userId, dto);
+        adminService.setUserPoints(userId, dto.getPoints());
+        return Result.ok();
+    }
+
+    /**
+     * 按天开通/续期用户会员（已有有效会员则顺延）
+     */
+    @PutMapping("/users/{userId}/membership")
+    public Result<Void> grantUserMembership(@PathVariable Long userId, @RequestBody AdminUserMembershipDTO dto) {
+        log.info("PUT /api/v1/admin/users/{}/membership body={}", userId, dto);
+        adminService.grantUserMembership(userId, dto.getDays());
         return Result.ok();
     }
 

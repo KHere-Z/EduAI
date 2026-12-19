@@ -63,6 +63,18 @@ public interface AdminService {
      */
     void deleteTeacher(Long userId);
 
+    // ==================== 用户点数/会员 ====================
+
+    /**
+     * 设置用户智学点（绝对值）
+     */
+    void setUserPoints(Long userId, Integer points);
+
+    /**
+     * 按天开通/续期用户会员（不赠送点数）
+     */
+    void grantUserMembership(Long userId, Integer days);
+
     // ==================== 排课查看 ====================
 
     /**

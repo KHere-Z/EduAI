@@ -19,6 +19,18 @@ public class AdminStudentVO {
 
     private Long id;
     private String name;
+    /** 关联登录账号ID（students.user_id；手工档案可能为 null） */
+    private Long userId;
+    /** 登录账号用户名 */
+    private String username;
+    /** 登录账号昵称 */
+    private String nickname;
+    /** 智学点余额（无账号时为 0） */
+    private Integer points;
+    /** 是否有效会员 */
+    private Boolean membershipActive;
+    /** 会员到期时间（非会员为 null） */
+    private LocalDateTime membershipExpiresAt;
     private String gender;
     private String contact;
     private String grade;

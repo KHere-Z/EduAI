@@ -5,6 +5,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 /**
@@ -33,4 +34,13 @@ public class AdminTeacherVO {
 
     /** 总剩余课时 */
     private Long totalHours;
+
+    /** 智学点余额 */
+    private Integer points;
+
+    /** 是否有效会员 */
+    private Boolean membershipActive;
+
+    /** 会员到期时间（非会员为 null） */
+    private LocalDateTime membershipExpiresAt;
 }

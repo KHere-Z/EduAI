@@ -17,6 +17,9 @@ public class AdminStudentDTO {
     @NotBlank(message = "姓名不能为空")
     private String name;
 
+    /** 昵称（选填，写入关联登录账号 users.nickname） */
+    private String nickname;
+
     /** 性别：男/女 */
     private String gender;
 
