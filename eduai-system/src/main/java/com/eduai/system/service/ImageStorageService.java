@@ -10,8 +10,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.UUID;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * 题库图片存储 — 把 base64 data URL 落盘为 {@code /uploads/question-images/**} 文件，返回 web URL。
@@ -59,15 +62,20 @@ public class ImageStorageService {
     }
 
     /**
-     * 存储二进制图片字节（multipart 上传等非 base64 场景），返回 web URL；失败返回 null。
+     * 把「分隔符拼接的多图字符串」逐段过一遍 {@link #persistIfBase64}，再把结果按同一分隔符拼回。
+     * <p>
+     * 分隔符必须是 base64 字母表外的字符（{@code \n}、{@code ||||} 安全；逗号不安全 ——
+     * data URL 头部 {@code data:image/jpeg;base64,} 自带一个逗号）。
+     * 已是 URL / 相对路径 / 空串的段会被原样保留；全串不含 base64 时直接返回原值（不拆分、不重排）。
+     * 空串 / blank 原样返回（与单值 {@link #persistIfBase64} 的"空串落库为空串"口径一致）。
      */
-    public String persistBytes(byte[] bytes, String ext, String subDir) {
-        try {
-            return store(bytes, ext, subDir);
-        } catch (Exception e) {
-            log.warn("图片落盘失败: {}", e.getMessage());
-            return null;
+    public String persistImages(String joined, String delimiter, String subDir) {
+        if (joined == null || joined.isBlank() || !joined.contains("data:image/")) {
+            return joined;
         }
+        return Arrays.stream(joined.split(Pattern.quote(delimiter), -1))
+                .map(v -> persistIfBase64(v, subDir))
+                .collect(Collectors.joining(delimiter));
     }
 
     /** 公共存储逻辑：优先 COS，回退本地磁盘 */

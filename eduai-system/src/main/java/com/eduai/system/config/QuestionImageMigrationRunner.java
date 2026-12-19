@@ -41,7 +41,7 @@ public class QuestionImageMigrationRunner implements CommandLineRunner {
         for (Question q : list) {
             q.setOriginalImageUrl(imageStorageService.persistIfBase64(q.getOriginalImageUrl(), "original"));
             q.setDiagramImageUrl(imageStorageService.persistIfBase64(q.getDiagramImageUrl(), "diagram"));
-            q.setTeacherAnalysisImage(imageStorageService.persistIfBase64(q.getTeacherAnalysisImage(), "analysis"));
+            q.setTeacherAnalysisImage(imageStorageService.persistImages(q.getTeacherAnalysisImage(), "\n", "analysis"));
         }
         // 实体处于托管态，事务提交时 dirty-checking 自动 flush 更新
         log.info("[图片迁移] 完成：{} 条题目已处理。", list.size());
