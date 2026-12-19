@@ -33,9 +33,14 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.Base64;
 import javax.imageio.ImageIO;
 import java.time.LocalDate;
@@ -368,14 +373,18 @@ public class ExamPaperServiceImpl implements ExamPaperService {
 
     private static final ObjectMapper PDF_JSON = new ObjectMapper();
 
-    /** 中文字体路径（按优先级尝试：classpath 捆绑 → Windows 系统 → macOS 系统） */
+    /** 中文字体路径（按优先级尝试：classpath 捆绑宋体 → Windows 系统宋体 → macOS/Linux 系统宋体） */
     private static final String[] CHINESE_FONT_PATHS = {
-            "fonts/NotoSansSC-Regular.ttf",
+            "fonts/NotoSerifSC-Regular.ttf",
             "C:/Windows/Fonts/simsun.ttc",
-            "C:/Windows/Fonts/msyh.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
+            "C:/Windows/Fonts/STSONG.TTF",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     };
+
+    /** CSS 字体别名：统一注册为 SimSun，CSS 中 font-family: "SimSun" 稳定命中 */
+    private static final String PDF_FONT_ALIAS = "SimSun";
 
     @Override
     public byte[] generatePdf(Long id) {
@@ -425,11 +434,11 @@ public class ExamPaperServiceImpl implements ExamPaperService {
         html.append("""
                 <!DOCTYPE html><html><head><meta charset="UTF-8"/>
                 <style>
-                  @page { size: A4; margin: 2cm 2.5cm; }
-                  body { font-family: "Noto Sans CJK SC","SimSun","PingFang SC","Microsoft YaHei",sans-serif;
-                         font-size: 12pt; line-height: 2; color: #333; }
-                  .main-title { text-align: center; font-size: 20pt; font-weight: bold; margin-bottom: 8px; }
-                  .section-title { font-size: 14pt; font-weight: bold; margin: 18px 0 10px 0;
+                  @page { size: A4; margin: 1.2cm 1.8cm; }
+                  body { font-family: "SimSun", serif;
+                         font-size: 11pt; line-height: 1.8; color: #333; }
+                  .main-title { text-align: center; font-size: 18pt; font-weight: bold; margin-bottom: 8px; }
+                  .section-title { font-size: 13pt; font-weight: bold; margin: 18px 0 10px 0;
                                    border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
                   .question { margin: 10px 0; padding-left: 12px; }
                   .question img.formula { vertical-align: baseline; margin: 0 2px; }
@@ -539,12 +548,16 @@ public class ExamPaperServiceImpl implements ExamPaperService {
         }
     }
 
-    /** 将本地图片转为 base64 data URL（仅允许 data URL 或 uploads 目录内图片，防止任意文件读取） */
+    /** 将图片转为 base64 data URL（支持 data URL、http(s) 远程图（COS 等）与 uploads 目录内本地图片） */
     private String resolveImageDataUrl(String imageUrl) {
         try {
             if (imageUrl == null || imageUrl.isBlank()) return null;
             if (imageUrl.startsWith("data:")) {
                 return imageUrl;
+            }
+            // 远程图片（COS 等公开 URL）：下载字节后内嵌 base64，避免 flying-saucer 直接加载远程图片不稳定
+            if (imageUrl.startsWith("http://") || imageUrl.startsWith("https://")) {
+                return resolveRemoteImageDataUrl(imageUrl);
             }
             // 归一化：拒绝绝对路径 / Windows 盘符 / 路径穿越（../）
             String normalized = imageUrl.replace('\\', '/');
@@ -597,6 +610,106 @@ public class ExamPaperServiceImpl implements ExamPaperService {
         }
     }
 
+    /** 远程图片下载超时（连接 / 读取） */
+    private static final Duration REMOTE_IMAGE_TIMEOUT = Duration.ofSeconds(8);
+    /** 远程图片大小上限（防止超大图片拖慢/拖垮出卷请求） */
+    private static final int REMOTE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+    private static final HttpClient REMOTE_IMAGE_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(REMOTE_IMAGE_TIMEOUT)
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
+
+    /**
+     * 下载 http(s) 远程图片（如 COS 公共 URL）并转为 data URL。
+     * 失败 / 超时 / 非图片 / SVG / 超过大小上限时返回 {@code null}，由调用方回退 [图片：url] 占位文本。
+     */
+    private String resolveRemoteImageDataUrl(String imageUrl) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(imageUrl))
+                    .timeout(REMOTE_IMAGE_TIMEOUT)
+                    .header("User-Agent", "EduAI-PDF-Exporter/1.0")
+                    .GET()
+                    .build();
+            HttpResponse<InputStream> response =
+                    REMOTE_IMAGE_CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            if (response.statusCode() != 200) {
+                response.body().close();
+                log.warn("远程图片下载失败: url={}, status={}", imageUrl, response.statusCode());
+                return null;
+            }
+            long contentLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+            if (contentLength > REMOTE_IMAGE_MAX_BYTES) {
+                response.body().close();
+                log.warn("远程图片过大: url={}, size={}", imageUrl, contentLength);
+                return null;
+            }
+            byte[] bytes;
+            try (InputStream in = response.body(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (out.size() + n > REMOTE_IMAGE_MAX_BYTES) {
+                        log.warn("远程图片超过大小上限: url={}, max={}", imageUrl, REMOTE_IMAGE_MAX_BYTES);
+                        return null;
+                    }
+                    out.write(buf, 0, n);
+                }
+                bytes = out.toByteArray();
+            }
+            if (bytes.length == 0) {
+                log.warn("远程图片内容为空: url={}", imageUrl);
+                return null;
+            }
+            String headerType = response.headers().firstValue("Content-Type").orElse("")
+                    .toLowerCase().split(";")[0].trim();
+            String mime = resolveRemoteImageMime(headerType, imageUrl, bytes);
+            if (mime == null) {
+                log.warn("远程图片类型不支持: url={}, contentType={}", imageUrl, headerType);
+                return null;
+            }
+            return "data:" + mime + ";base64," + Base64.getEncoder().encodeToString(bytes);
+        } catch (Exception e) {
+            log.warn("远程图片下载失败: url={}, err={}", imageUrl, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 判定远程图片 MIME：响应头 Content-Type → 字节魔数 → URL 扩展名 → 兜底 image/jpeg；SVG 返回 null */
+    private String resolveRemoteImageMime(String contentType, String imageUrl, byte[] bytes) {
+        if (contentType.startsWith("image/")) {
+            if (contentType.equals("image/svg+xml")) return null; // flying-saucer 对 SVG 支持差，直接跳过
+            return contentType;
+        }
+        // 魔数优先于扩展名（应对 COS 返回 application/octet-stream 的情况）
+        if (bytes.length >= 8
+                && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') {
+            return "image/png";
+        }
+        if (bytes.length >= 3
+                && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if (bytes.length >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F') {
+            return "image/gif";
+        }
+        if (bytes.length >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+            return "image/webp";
+        }
+        String path = imageUrl;
+        int q = path.indexOf('?');
+        if (q >= 0) path = path.substring(0, q);
+        String ext = path.contains(".") ? path.substring(path.lastIndexOf('.') + 1).toLowerCase() : "";
+        return switch (ext) {
+            case "png" -> "image/png";
+            case "jpg", "jpeg" -> "image/jpeg";
+            case "gif" -> "image/gif";
+            case "webp" -> "image/webp";
+            case "svg" -> null;
+            default -> "image/jpeg";
+        };
+    }
+
     /** HTML 特殊字符转义 */
     private String escapeHtml(String s) {
         if (s == null) return "";
@@ -606,32 +719,44 @@ public class ExamPaperServiceImpl implements ExamPaperService {
     // ==================== 中文字体注册 ====================
 
     private void registerChineseFont(ITextRenderer renderer) {
-        // 1. 尝试 classpath 捆绑字体
-        try (InputStream is = getClass().getClassLoader().getResourceAsStream("fonts/NotoSansSC-Regular.ttf")) {
-            if (is != null) {
-                Path tmp = Files.createTempFile("pdf-cjk-", ".ttf");
-                Files.copy(is, tmp, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                renderer.getFontResolver().addFont(tmp.toAbsolutePath().toString(), BaseFont.IDENTITY_H, BaseFont.EMBEDDED);
-                tmp.toFile().deleteOnExit();
-                log.info("PDF 中文字体: classpath 捆绑字体已注册");
-                return;
-            }
-        } catch (Exception ignored) {}
+        // 1. 尝试 classpath 捆绑宋体（常规 + 粗体，统一别名 SimSun 供 CSS 命中）
+        boolean registered = registerClasspathFont(renderer, "fonts/NotoSerifSC-Regular.ttf");
+        if (registered) {
+            registerClasspathFont(renderer, "fonts/NotoSerifSC-Bold.ttf");
+            log.info("PDF 中文字体: classpath 捆绑宋体已注册 (别名 {})", PDF_FONT_ALIAS);
+            return;
+        }
 
-        // 2. 回退：尝试系统字体路径
+        // 2. 回退：尝试系统宋体路径
         for (String fontPath : CHINESE_FONT_PATHS) {
             if (fontPath.startsWith("fonts/")) continue;
             try {
                 Path p = Path.of(fontPath);
                 if (Files.exists(p)) {
-                    renderer.getFontResolver().addFont(fontPath, BaseFont.IDENTITY_H, BaseFont.EMBEDDED);
-                    log.info("PDF 中文字体: 系统字体 {} 已注册", fontPath);
+                    renderer.getFontResolver().addFont(fontPath, PDF_FONT_ALIAS, BaseFont.IDENTITY_H, true, null);
+                    log.info("PDF 中文字体: 系统字体 {} 已注册 (别名 {})", fontPath, PDF_FONT_ALIAS);
                     return;
                 }
             } catch (Exception ignored) {}
         }
 
         log.warn("未找到中文字体文件，PDF 中文可能乱码。请将字体放到 src/main/resources/fonts/");
+    }
+
+    /** 从 classpath 读取字体文件并注册为 PDF_FONT_ALIAS 别名；不存在或失败返回 false */
+    private boolean registerClasspathFont(ITextRenderer renderer, String resourcePath) {
+        try (InputStream is = getClass().getClassLoader().getResourceAsStream(resourcePath)) {
+            if (is == null) return false;
+            Path tmp = Files.createTempFile("pdf-cjk-", ".ttf");
+            Files.copy(is, tmp, StandardCopyOption.REPLACE_EXISTING);
+            renderer.getFontResolver().addFont(
+                    tmp.toAbsolutePath().toString(), PDF_FONT_ALIAS, BaseFont.IDENTITY_H, true, null);
+            tmp.toFile().deleteOnExit();
+            return true;
+        } catch (Exception e) {
+            log.warn("classpath 字体注册失败: {} ({})", resourcePath, e.getMessage());
+            return false;
+        }
     }
 
     // ==================== 试卷分析报告 HTML 构建 ====================
