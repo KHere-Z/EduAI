@@ -44,10 +44,14 @@ import java.time.Duration;
 import java.util.Base64;
 import javax.imageio.ImageIO;
 import java.time.LocalDate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -441,6 +445,14 @@ public class ExamPaperServiceImpl implements ExamPaperService {
                   .section-title { font-size: 13pt; font-weight: bold; margin: 18px 0 10px 0;
                                    border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
                   .question { margin: 10px 0; padding-left: 12px; }
+                  .question table { border-collapse: collapse; width: 100%; margin: 6px 0;
+                                    font-size: 10.5pt; line-height: 1.5; }
+                  .question caption { font-weight: bold; padding: 4px 0; }
+                  .question th, .question td { border: 1px solid #666; padding: 4px 8px;
+                                               text-align: left; vertical-align: middle; }
+                  .question th { font-weight: bold; text-align: center; background-color: #f3f4f6; }
+                  .question tr { page-break-inside: avoid; }
+                  .question ul, .question ol { margin: 4px 0; padding-left: 22px; }
                   .question img.formula { vertical-align: baseline; margin: 0 2px; }
                   .question img.diagram { display: block; max-width: 80%; margin: 8px 0; }
                   .page-break { page-break-before: always; }
@@ -522,28 +534,214 @@ public class ExamPaperServiceImpl implements ExamPaperService {
         return html.toString();
     }
 
-    /** 将题目文本中的 $...$ LaTeX 公式渲染为 &lt;img&gt; 嵌入 HTML，基线与正文对齐 */
+    /** 允许在题目文本中直出的 HTML 标签（AI/OCR 生成的题目常内嵌 &lt;table&gt; 等标签） */
+    private static final Set<String> PDF_HTML_TAGS = Set.of(
+            "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col",
+            "div", "span", "p", "br", "hr", "b", "strong", "i", "em", "u", "s", "del", "ins",
+            "sub", "sup", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "center", "blockquote");
+
+    private static final Set<String> PDF_HTML_VOID_TAGS = Set.of("br", "hr", "col");
+
+    /** 表格结构标签之间只允许结构子元素，其中的纯空白文本节点直接丢弃 */
+    private static final Set<String> PDF_TABLE_STRUCT_TAGS = Set.of("table", "thead", "tbody", "tfoot", "tr", "colgroup");
+
+    private static final Pattern HTML_TAG_PATTERN =
+            Pattern.compile("<\\s*(/?)\\s*([a-zA-Z][a-zA-Z0-9]*)([^>]*)>");
+    private static final Pattern HTML_ATTR_PATTERN =
+            Pattern.compile("([a-zA-Z-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))");
+
+    /**
+     * 将题目文本中的 $...$ LaTeX 公式渲染为 &lt;img&gt; 嵌入 HTML，基线与正文对齐；
+     * 同时保留白名单内的 HTML 标签（如 &lt;table&gt;/&lt;tr&gt;/&lt;td&gt;）并转义其余文本，
+     * 换行转为 &lt;br/&gt;。
+     */
     private void renderQuestionText(StringBuilder html, String text) {
         String normalized = text.replaceAll("\\$\\$([^$]+)\\$\\$", "\\$$1\\$");
-        String[] parts = normalized.split("\\$");
-
-        for (int i = 0; i < parts.length; i++) {
-            if (parts[i].isEmpty()) continue;
-            if (i % 2 == 1) {
-                try {
-                    LatexRenderer.FormulaResult r = LatexRenderer.render(parts[i].trim(), 12f);
-                    // vertical-align 负值将公式下移，使公式基线与文本基线对齐
-                    html.append("<img class=\"formula\" style=\"vertical-align: -")
-                            .append(r.depth()).append("px\" src=\"")
-                            .append(r.dataUrl()).append("\" alt=\"")
-                            .append(escapeHtml(parts[i].trim())).append("\"/>");
-                } catch (Exception e) {
-                    log.warn("公式渲染失败, 回退为纯文本: latex={}, err={}", parts[i], e.getMessage());
-                    html.append("<span style=\"font-style:italic\">")
-                            .append(escapeHtml(parts[i].trim())).append("</span>");
+        Deque<String> tagStack = new ArrayDeque<>();
+        StringBuilder plain = new StringBuilder();
+        int i = 0;
+        while (i < normalized.length()) {
+            char c = normalized.charAt(i);
+            if (c == '$') {
+                int end = normalized.indexOf('$', i + 1);
+                if (end > i) {
+                    flushPlainText(html, plain, tagStack);
+                    String latex = normalized.substring(i + 1, end).trim();
+                    if (!latex.isEmpty()) {
+                        appendFormula(html, latex);
+                    }
+                    i = end + 1;
+                    continue;
                 }
+            }
+            if (c == '<') {
+                Matcher m = HTML_TAG_PATTERN.matcher(normalized);
+                m.region(i, normalized.length());
+                // 属性部分必须像合法的 HTML 属性，避免把数学文本中的 "a<b 且 c>d" 误判为标签
+                if (m.lookingAt() && isPlausibleHtmlAttrs(m.group(3))) {
+                    String tagName = m.group(2).toLowerCase(Locale.ROOT);
+                    flushPlainText(html, plain, tagStack);
+                    // 非白名单标签直接丢弃标签本身，内部文本照常输出
+                    if (PDF_HTML_TAGS.contains(tagName)) {
+                        appendHtmlTag(html, m.group(1).equals("/"), tagName, m.group(3), tagStack);
+                    }
+                    i = m.end();
+                    continue;
+                }
+            }
+            plain.append(c);
+            i++;
+        }
+        flushPlainText(html, plain, tagStack);
+        // 补齐未闭合标签，避免破坏 PDF 容器的 XHTML 结构
+        while (!tagStack.isEmpty()) {
+            html.append("</").append(tagStack.pop()).append(">");
+        }
+    }
+
+    private static final Pattern HTML_ATTRS_ONLY_PATTERN = Pattern.compile(
+            "(?:\\s*[a-zA-Z-]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"'>]+))?)*\\s*");
+
+    private boolean isPlausibleHtmlAttrs(String attrs) {
+        if (attrs == null || attrs.isBlank()) return true;
+        String a = attrs.trim();
+        if (a.equals("/")) return true;
+        if (a.endsWith("/")) a = a.substring(0, a.length() - 1).trim();
+        return HTML_ATTRS_ONLY_PATTERN.matcher(a).matches();
+    }
+
+    private void appendFormula(StringBuilder html, String latex) {
+        try {
+            LatexRenderer.FormulaResult r = LatexRenderer.render(latex, 12f);
+            // vertical-align 负值将公式下移，使公式基线与文本基线对齐
+            html.append("<img class=\"formula\" style=\"vertical-align: -")
+                    .append(r.depth()).append("px\" src=\"")
+                    .append(r.dataUrl()).append("\" alt=\"")
+                    .append(escapeHtml(latex)).append("\"/>");
+        } catch (Exception e) {
+            log.warn("公式渲染失败, 回退为纯文本: latex={}, err={}", latex, e.getMessage());
+            html.append("<span style=\"font-style:italic\">")
+                    .append(escapeHtml(latex)).append("</span>");
+        }
+    }
+
+    /** 输出普通文本：转义特殊字符、保留 HTML 实体，换行转为 &lt;br/&gt; */
+    private void flushPlainText(StringBuilder html, StringBuilder plain, Deque<String> tagStack) {
+        if (plain.length() == 0) return;
+        String s = plain.toString();
+        plain.setLength(0);
+        String top = tagStack.peek();
+        if (top != null && PDF_TABLE_STRUCT_TAGS.contains(top) && s.isBlank()) {
+            return;
+        }
+        int start = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\r' || c == '\n') {
+                appendEscapedText(html, s.substring(start, i));
+                if (c == '\r' && i + 1 < s.length() && s.charAt(i + 1) == '\n') i++;
+                html.append("<br/>");
+                start = i + 1;
+            }
+        }
+        appendEscapedText(html, s.substring(start));
+    }
+
+    /** 转义文本中的 &lt; &gt; &amp;，但保留合法 HTML 实体（如 &amp;nbsp; &amp;times; &amp;#160;） */
+    private void appendEscapedText(StringBuilder html, String s) {
+        if (s.isEmpty()) return;
+        int i = 0;
+        while (i < s.length()) {
+            char c = s.charAt(i);
+            if (c == '&') {
+                int semi = s.indexOf(';', i + 1);
+                if (semi > i + 1 && semi - i <= 10 && isHtmlEntity(s, i + 1, semi)) {
+                    html.append(s, i, semi + 1);
+                    i = semi + 1;
+                    continue;
+                }
+                html.append("&amp;");
+                i++;
+            } else if (c == '<') {
+                html.append("&lt;");
+                i++;
+            } else if (c == '>') {
+                html.append("&gt;");
+                i++;
             } else {
-                html.append(escapeHtml(parts[i]));
+                html.append(c);
+                i++;
+            }
+        }
+    }
+
+    private boolean isHtmlEntity(String s, int start, int end) {
+        String body = s.substring(start, end);
+        if (body.startsWith("#")) {
+            String num = body.substring(1);
+            return num.matches("\\d{1,6}") || num.matches("[xX][0-9a-fA-F]{1,6}");
+        }
+        return body.matches("[a-zA-Z][a-zA-Z0-9]{1,9}");
+    }
+
+    /** 输出白名单 HTML 标签（规范化小写、仅保留安全属性、保证标签闭合） */
+    private void appendHtmlTag(StringBuilder html, boolean closing, String tagName, String attrText,
+                               Deque<String> tagStack) {
+        if (closing) {
+            if (PDF_HTML_VOID_TAGS.contains(tagName)) return;
+            if (!tagStack.contains(tagName)) return;
+            while (!tagStack.isEmpty()) {
+                String open = tagStack.pop();
+                html.append("</").append(open).append(">");
+                if (open.equals(tagName)) break;
+            }
+            return;
+        }
+        String attrs = attrText == null ? "" : attrText.trim();
+        boolean selfClosing = attrs.endsWith("/");
+        if (selfClosing) {
+            attrs = attrs.substring(0, attrs.length() - 1).trim();
+        }
+        html.append("<").append(tagName);
+        appendSafeHtmlAttrs(html, tagName, attrs);
+        if (PDF_HTML_VOID_TAGS.contains(tagName) || selfClosing) {
+            if (PDF_HTML_VOID_TAGS.contains(tagName)) {
+                html.append("/>");
+            } else {
+                html.append("></").append(tagName).append(">");
+            }
+            return;
+        }
+        html.append(">");
+        tagStack.push(tagName);
+    }
+
+    private void appendSafeHtmlAttrs(StringBuilder html, String tagName, String attrText) {
+        if (attrText == null || attrText.isBlank()) return;
+        Matcher m = HTML_ATTR_PATTERN.matcher(attrText);
+        while (m.find()) {
+            String name = m.group(1).toLowerCase(Locale.ROOT);
+            String value = m.group(2) != null ? m.group(2)
+                    : m.group(3) != null ? m.group(3) : m.group(4);
+            if (value == null) continue;
+            value = value.trim();
+            String safe = null;
+            boolean cell = "td".equals(tagName) || "th".equals(tagName)
+                    || "col".equals(tagName) || "colgroup".equals(tagName);
+            if (cell && ("colspan".equals(name) || "rowspan".equals(name))) {
+                if (value.matches("\\d{1,2}")) {
+                    int n = Integer.parseInt(value);
+                    if (n >= 1 && n <= 64) safe = value;
+                }
+            } else if ("align".equals(name) && Set.of("table", "tr", "td", "th", "div", "p").contains(tagName)) {
+                String v = value.toLowerCase(Locale.ROOT);
+                if (Set.of("left", "center", "right").contains(v)) safe = v;
+            } else if ("valign".equals(name) && Set.of("tr", "td", "th").contains(tagName)) {
+                String v = value.toLowerCase(Locale.ROOT);
+                if (Set.of("top", "middle", "bottom").contains(v)) safe = v;
+            }
+            if (safe != null) {
+                html.append(' ').append(name).append("=\"").append(safe).append('"');
             }
         }
     }
