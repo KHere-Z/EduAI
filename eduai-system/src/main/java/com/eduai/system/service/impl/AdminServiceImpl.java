@@ -60,6 +60,7 @@ public class AdminServiceImpl implements AdminService {
     private final AiModelRepository aiModelRepository;
     private final DeepSeekConfig deepSeekConfig;
     private final QuestionRepository questionRepository;
+    private final QuestionStudentRepository questionStudentRepository;
     private final MetricService metricService;
     private final MembershipRepository membershipRepository;
     private final PointService pointService;
@@ -360,7 +361,9 @@ public class AdminServiceImpl implements AdminService {
         Student student = studentRepository.findById(id)
                 .orElseThrow(() -> new BusinessException(404, "学生不存在"));
 
-        // 级联删除：错题 → teacher_student
+        // 级联删除：错题 → 题目-学生关联 → teacher_student
+        questionStudentRepository.deleteByStudentId(id);
+        questionStudentRepository.flush();
         questionRepository.deleteByStudentId(id);
         List<TeacherStudent> tsList = teacherStudentRepository.findByStudentId(id);
         if (!tsList.isEmpty()) {

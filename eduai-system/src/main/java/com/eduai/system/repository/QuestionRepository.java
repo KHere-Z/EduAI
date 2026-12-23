@@ -18,16 +18,6 @@ public interface QuestionRepository extends JpaRepository<Question, Long>,
         JpaSpecificationExecutor<Question> {
 
     /**
-     * 按学生ID和学科查询错题（学生端我的错题库）
-     */
-    Page<Question> findByStudentIdAndSubjectAndType(Long studentId, String subject, String type, Pageable pageable);
-
-    /**
-     * 按学生ID查询所有错题
-     */
-    Page<Question> findByStudentIdAndType(Long studentId, String type, Pageable pageable);
-
-    /**
      * 按学生ID + 学科 + 年级查询待做题（新题，全校共享）
      */
     Page<Question> findByTypeAndSubjectAndGradeLevel(String type, String subject, String gradeLevel, Pageable pageable);

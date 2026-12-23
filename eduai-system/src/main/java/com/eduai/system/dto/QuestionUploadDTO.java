@@ -20,8 +20,11 @@ public class QuestionUploadDTO {
     /** 类型：NEW=新题 / WRONG=错题（为空默认 NEW） */
     private String type;
 
-    /** 错题所属学生ID → students.id（仅 WRONG 时有意义） */
+    /** 错题所属学生ID → students.id（旧字段，兼容；多学生请用 studentIds） */
     private Long studentId;
+
+    /** 错题所属学生ID列表 → students.id（仅 WRONG 时有意义；非空时优先，studentId 作兼容回退） */
+    private java.util.List<Long> studentIds;
 
     /** 正确答案 */
     private String answer;
