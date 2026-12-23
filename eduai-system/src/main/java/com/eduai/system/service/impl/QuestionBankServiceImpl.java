@@ -241,7 +241,12 @@ public class QuestionBankServiceImpl implements QuestionBankService {
             replaceKnowledgePointLinks(id, dto.getKnowledgePointIds());
         }
         if (dto.getDifficulty() != null) q.setDifficulty(dto.getDifficulty());
-        if (dto.getGradeLevel() != null) q.setGradeLevel(dto.getGradeLevel());
+        if (dto.getGradeLevel() != null) {
+            if (dto.getGradeLevel().isBlank()) {
+                throw new BusinessException(400, "请选择题目的年级·学期");
+            }
+            q.setGradeLevel(dto.getGradeLevel().trim());
+        }
         if (dto.getDiagramImageUrl() != null) q.setDiagramImageUrl(imageStorageService.persistIfBase64(dto.getDiagramImageUrl(), "diagram"));
         if (dto.getDiagramStatus() != null) q.setDiagramStatus(dto.getDiagramStatus());
         if (dto.getTeacherAnalysis() != null) q.setTeacherAnalysis(dto.getTeacherAnalysis());
@@ -289,6 +294,11 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         checkTeacher();
         Long teacherId = getCurrentUserId();
 
+        // 年级·学期必填：与前端表单校验形成双保险
+        if (dto.getGradeLevel() == null || dto.getGradeLevel().isBlank()) {
+            throw new BusinessException(400, "请选择题目的年级·学期");
+        }
+
         String type = normalizeType(dto.getType());
         if (type == null) type = "NEW";
         Long studentId = null;
@@ -310,7 +320,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 .answer(dto.getAnswer())
                 .knowledgePointIds(dto.getKnowledgePointIds())
                 .difficulty(dto.getDifficulty())
-                .gradeLevel(dto.getGradeLevel())
+                .gradeLevel(dto.getGradeLevel().trim())
                 .originalImageUrl(imageStorageService.persistIfBase64(dto.getOriginalImageUrl(), "original"))
                 .diagramImageUrl(imageStorageService.persistIfBase64(dto.getDiagramImageUrl(), "diagram"))
                 .diagramStatus(dto.getDiagramStatus() != null ? dto.getDiagramStatus() : "NONE")

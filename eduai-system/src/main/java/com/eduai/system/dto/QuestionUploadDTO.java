@@ -32,7 +32,8 @@ public class QuestionUploadDTO {
     /** 难度：EASY / MEDIUM / HARD */
     private String difficulty;
 
-    /** 年级·学期 */
+    /** 年级·学期（必填，如"初一·上学期"） */
+    @NotBlank(message = "请选择题目的年级·学期")
     private String gradeLevel;
 
     /** 原图片URL（拍照上传） */
