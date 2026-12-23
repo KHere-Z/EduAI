@@ -8,6 +8,7 @@ import com.eduai.system.dto.QuestionUpdateDTO;
 import com.eduai.system.dto.QuestionUploadDTO;
 import com.eduai.system.entity.Question;
 import com.eduai.system.entity.QuestionKnowledgePoint;
+import com.eduai.system.entity.QuestionStudent;
 import com.eduai.system.entity.Student;
 import com.eduai.system.entity.StudentEnrollment;
 import com.eduai.system.entity.StudentQuestionProgress;
@@ -15,6 +16,7 @@ import com.eduai.system.entity.TeacherStudent;
 import com.eduai.system.repository.KnowledgePointRepository;
 import com.eduai.system.repository.QuestionKnowledgePointRepository;
 import com.eduai.system.repository.QuestionRepository;
+import com.eduai.system.repository.QuestionStudentRepository;
 import com.eduai.system.repository.StudentEnrollmentRepository;
 import com.eduai.system.repository.StudentQuestionProgressRepository;
 import com.eduai.system.repository.StudentRepository;
@@ -50,6 +52,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
 
     private final QuestionRepository questionRepository;
     private final QuestionKnowledgePointRepository questionKnowledgePointRepository;
+    private final QuestionStudentRepository questionStudentRepository;
     private final StudentRepository studentRepository;
     private final UserRepository userRepository;
     private final KnowledgePointRepository knowledgePointRepository;
@@ -95,6 +98,112 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         }
     }
 
+    /** 规整学生ID列表：去 null、去重、保序 */
+    private List<Long> normalizeStudentIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) return Collections.emptyList();
+        Set<Long> set = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id != null) set.add(id);
+        }
+        return new ArrayList<>(set);
+    }
+
+    /** 错题目标学生集合：studentIds 非空优先，否则回退 [studentId] */
+    private List<Long> resolveTargetStudentIds(List<Long> studentIds, Long studentId) {
+        List<Long> ids = normalizeStudentIds(studentIds);
+        if (ids.isEmpty() && studentId != null) {
+            ids = List.of(studentId);
+        }
+        return ids;
+    }
+
+    /** 逐个校验学生与当前老师存在绑定关系 */
+    private void checkStudentsBoundToTeacher(Long teacherId, List<Long> studentIds) {
+        for (Long sid : studentIds) {
+            checkStudentBoundToTeacher(teacherId, sid);
+        }
+    }
+
+    /**
+     * 题目 → 关联学生ID列表映射。
+     * 优先 question_student 关联表；老数据无关联行时回退 question_bank.student_id。
+     * 首个学生与 question_bank.student_id 对齐。
+     */
+    private Map<Long, List<Long>> loadStudentIdsMap(List<Question> questions) {
+        if (questions == null || questions.isEmpty()) return Collections.emptyMap();
+        List<Long> qids = questions.stream()
+                .map(Question::getId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toList());
+        Map<Long, List<Long>> rel = new HashMap<>();
+        if (!qids.isEmpty()) {
+            for (QuestionStudent qs : questionStudentRepository.findByQuestionIdInOrderByIdAsc(qids)) {
+                rel.computeIfAbsent(qs.getQuestionId(), k -> new ArrayList<>()).add(qs.getStudentId());
+            }
+        }
+        Map<Long, List<Long>> result = new HashMap<>();
+        for (Question q : questions) {
+            List<Long> ids = rel.get(q.getId());
+            if (ids == null || ids.isEmpty()) {
+                ids = q.getStudentId() != null ? List.of(q.getStudentId()) : Collections.emptyList();
+            } else if (q.getStudentId() != null && ids.contains(q.getStudentId())) {
+                ids = new ArrayList<>(ids);
+                ids.remove(q.getStudentId());
+                ids.add(0, q.getStudentId());
+            }
+            result.put(q.getId(), ids);
+        }
+        return result;
+    }
+
+    /** 单题关联学生ID列表 */
+    private List<Long> loadStudentIds(Question q) {
+        if (q == null || q.getId() == null) return Collections.emptyList();
+        return loadStudentIdsMap(List.of(q)).getOrDefault(q.getId(), Collections.emptyList());
+    }
+
+    /** 当前老师是否绑定了该题任一关联学生 */
+    private boolean isBoundToAnyQuestionStudent(Long teacherId, Question q) {
+        for (Long sid : loadStudentIds(q)) {
+            if (teacherStudentRepository.findByTeacherIdAndStudentId(teacherId, sid).isPresent()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 重建题目-学生关联：先清后写（首个学生即 question_bank.student_id） */
+    private void replaceStudentLinks(Long questionId, List<Long> studentIds) {
+        questionStudentRepository.deleteByQuestionId(questionId);
+        // 强制 flush：避免新旧关联存在重叠学生时撞 uk_question_student 唯一约束
+        questionStudentRepository.flush();
+        if (studentIds == null || studentIds.isEmpty()) return;
+        List<QuestionStudent> links = studentIds.stream()
+                .map(sid -> QuestionStudent.builder()
+                        .questionId(questionId)
+                        .studentId(sid)
+                        .build())
+                .collect(Collectors.toList());
+        questionStudentRepository.saveAll(links);
+    }
+
+    /** 学生错题查询条件：type=WRONG 且关联学生包含该学生（关联表优先，回退单列 student_id） */
+    private Specification<Question> wrongQuestionsOfStudentSpec(Long studentId, String subject) {
+        List<Long> linkedQuestionIds = questionStudentRepository.findQuestionIdsByStudentId(studentId);
+        return (root, query, cb) -> {
+            List<Predicate> predicates = new ArrayList<>();
+            predicates.add(cb.equal(root.get("type"), "WRONG"));
+            if (subject != null && !subject.isBlank()) {
+                predicates.add(cb.equal(root.get("subject"), subject));
+            }
+            Predicate linked = linkedQuestionIds.isEmpty()
+                    ? cb.disjunction()
+                    : root.get("id").in(linkedQuestionIds);
+            predicates.add(cb.or(linked, cb.equal(root.get("studentId"), studentId)));
+            return cb.and(predicates.toArray(new Predicate[0]));
+        };
+    }
+
     /** 校验当前用户是否为教师（roleType=3） */
     private void checkTeacher() {
         Long userId = StpUtil.getLoginIdAsLong();
@@ -129,7 +238,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
      */
     private boolean canManageQuestion(Question q, Long teacherId) {
         if ("STUDENT".equals(q.getSource())) {
-            return teacherStudentRepository.findByTeacherIdAndStudentId(teacherId, q.getStudentId()).isPresent();
+            return isBoundToAnyQuestionStudent(teacherId, q);
         }
         return q.getTeacherId() != null && q.getTeacherId().equals(teacherId);
     }
@@ -152,16 +261,6 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         Pageable pageable = PageRequest.of(page - 1, pageSize, Sort.by(Sort.Direction.DESC, "id"));
         Page<Question> questionPage = questionRepository.findAll(spec, pageable);
 
-        // 批量查询学生名称
-        Set<Long> studentIds = questionPage.getContent().stream()
-                .map(Question::getStudentId)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toSet());
-        Map<Long, String> studentNameMap = studentIds.isEmpty()
-                ? Collections.emptyMap()
-                : studentRepository.findAllById(studentIds).stream()
-                        .collect(Collectors.toMap(Student::getId, Student::getName));
-
         // 批量查询老师名称
         Set<Long> teacherIds = questionPage.getContent().stream()
                 .map(Question::getTeacherId)
@@ -175,9 +274,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         // 批量解析知识点 ID → 名称
         Map<Long, String> kpNameMap = resolveKpNameMap(questionPage.getContent());
 
-        List<QuestionVO> list = questionPage.getContent().stream()
-                .map(q -> toVO(q, studentNameMap, teacherNameMap, kpNameMap))
-                .collect(Collectors.toList());
+        List<QuestionVO> list = toVOList(questionPage.getContent(), teacherNameMap, kpNameMap);
 
         return QuestionPageVO.builder()
                 .list(list)
@@ -197,16 +294,9 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 .orElseThrow(() -> new BusinessException(404, "题目不存在"));
         // 私域题仅上传老师可见；共享题所有老师可见；学生错题(source=STUDENT)仅绑定老师可见
         boolean boundStudentQ = "STUDENT".equals(q.getSource())
-                && teacherStudentRepository.findByTeacherIdAndStudentId(teacherId, q.getStudentId()).isPresent();
+                && isBoundToAnyQuestionStudent(teacherId, q);
         if (!Boolean.TRUE.equals(q.getShared()) && !teacherId.equals(q.getTeacherId()) && !boundStudentQ) {
             throw new BusinessException(403, "无权访问他人私域题目");
-        }
-
-        Map<Long, String> studentNameMap = Collections.emptyMap();
-        if (q.getStudentId() != null) {
-            studentNameMap = studentRepository.findById(q.getStudentId())
-                    .map(s -> Map.of(s.getId(), s.getName()))
-                    .orElse(Collections.emptyMap());
         }
 
         Map<Long, String> teacherNameMap = Collections.emptyMap();
@@ -217,7 +307,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         }
 
         Map<Long, String> kpNameMap = resolveKpNameMap(List.of(q));
-        return toVO(q, studentNameMap, teacherNameMap, kpNameMap);
+        return toVOList(List.of(q), teacherNameMap, kpNameMap).get(0);
     }
 
     @Override
@@ -260,21 +350,34 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         String questionType = normalizeQuestionType(dto.getQuestionType());
         if (questionType != null) q.setQuestionType(questionType);
         // 题目类型（新题/错题）与错题所属学生：学生错题归属由学生端决定，老师端不可改
-        if (!"STUDENT".equals(q.getSource()) && (dto.getType() != null || dto.getStudentId() != null)) {
+        List<Long> newStudentIds = null;
+        if (!"STUDENT".equals(q.getSource())
+                && (dto.getType() != null || dto.getStudentId() != null || dto.getStudentIds() != null)) {
             String dtoType = normalizeType(dto.getType());
             String finalType = dtoType != null ? dtoType : (q.getType() != null ? q.getType() : "NEW");
             if ("WRONG".equals(finalType)) {
-                Long targetStudentId = dto.getStudentId() != null ? dto.getStudentId() : q.getStudentId();
-                if (targetStudentId == null) {
+                List<Long> targetStudentIds;
+                if (dto.getStudentIds() != null) {
+                    // 新字段优先：整体替换归属（空列表时回退单值 studentId）
+                    targetStudentIds = resolveTargetStudentIds(dto.getStudentIds(), dto.getStudentId());
+                } else if (dto.getStudentId() != null) {
+                    targetStudentIds = List.of(dto.getStudentId());
+                } else {
+                    // 本次未传学生字段：沿用现有归属
+                    targetStudentIds = resolveTargetStudentIds(loadStudentIds(q), q.getStudentId());
+                }
+                if (targetStudentIds.isEmpty()) {
                     throw new BusinessException(400, "错题必须指定学生");
                 }
-                checkStudentBoundToTeacher(teacherId, targetStudentId);
+                checkStudentsBoundToTeacher(teacherId, targetStudentIds);
                 q.setType("WRONG");
-                q.setStudentId(targetStudentId);
+                q.setStudentId(targetStudentIds.get(0));
+                newStudentIds = targetStudentIds;
             } else {
                 // 改回新题时必须清掉旧学生归属，避免「学生(仅错题)」筛选挂到不该有的 studentId
                 q.setType("NEW");
                 q.setStudentId(null);
+                newStudentIds = Collections.emptyList();
             }
         }
         if (dto.getShared() != null) {
@@ -283,6 +386,9 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         }
 
         q = questionRepository.save(q);
+        if (newStudentIds != null) {
+            replaceStudentLinks(id, newStudentIds);
+        }
         log.info("教师{} 更新题目: id={}", getCurrentUserId(), id);
 
         return getQuestion(id);
@@ -301,14 +407,15 @@ public class QuestionBankServiceImpl implements QuestionBankService {
 
         String type = normalizeType(dto.getType());
         if (type == null) type = "NEW";
-        Long studentId = null;
+        List<Long> studentIds = Collections.emptyList();
         if ("WRONG".equals(type)) {
-            if (dto.getStudentId() == null) {
+            studentIds = resolveTargetStudentIds(dto.getStudentIds(), dto.getStudentId());
+            if (studentIds.isEmpty()) {
                 throw new BusinessException(400, "错题必须指定学生");
             }
-            checkStudentBoundToTeacher(teacherId, dto.getStudentId());
-            studentId = dto.getStudentId();
+            checkStudentsBoundToTeacher(teacherId, studentIds);
         }
+        Long studentId = studentIds.isEmpty() ? null : studentIds.get(0);
 
         Question q = Question.builder()
                 .subject(dto.getSubject())
@@ -335,23 +442,19 @@ public class QuestionBankServiceImpl implements QuestionBankService {
 
         q = questionRepository.save(q);
         replaceKnowledgePointLinks(q.getId(), dto.getKnowledgePointIds());
-        log.info("教师{} 上传题目: id={}, type={}, subject={}, title={}", teacherId, q.getId(), q.getType(), q.getSubject(),
-                q.getTitle().length() > 30 ? q.getTitle().substring(0, 30) + "..." : q.getTitle());
+        if (!studentIds.isEmpty()) {
+            replaceStudentLinks(q.getId(), studentIds);
+        }
+        log.info("教师{} 上传题目: id={}, type={}, subject={}, studentIds={}, title={}", teacherId, q.getId(), q.getType(), q.getSubject(),
+                studentIds, q.getTitle().length() > 30 ? q.getTitle().substring(0, 30) + "..." : q.getTitle());
 
         // 查询老师名称
         Map<Long, String> teacherNameMap = userRepository.findById(teacherId)
                 .map(u -> Map.of(teacherId, u.getRealName() != null ? u.getRealName() : u.getUsername()))
                 .orElse(Collections.emptyMap());
 
-        // 错题回填学生姓名
-        Map<Long, String> studentNameMap = studentId != null
-                ? studentRepository.findById(studentId)
-                        .map(s -> Map.of(s.getId(), s.getName()))
-                        .orElse(Collections.emptyMap())
-                : Collections.emptyMap();
-
         Map<Long, String> kpNameMap = resolveKpNameMap(List.of(q));
-        return toVO(q, studentNameMap, teacherNameMap, kpNameMap);
+        return toVOList(List.of(q), teacherNameMap, kpNameMap).get(0);
     }
 
     @Override
@@ -418,21 +521,15 @@ public class QuestionBankServiceImpl implements QuestionBankService {
             throw new BusinessException(403, "未绑定该学生，无权查看");
         }
 
-        // 3. 查该学生的错题（复用学生端查询逻辑，studentId 即 students.id）
+        // 3. 查该学生的错题（关联表包含该学生 / 兼容单列 student_id）
         Pageable pageable = PageRequest.of(page - 1, pageSize, Sort.by(Sort.Direction.DESC, "id"));
-        Page<Question> questionPage;
-        if (subject != null && !subject.isBlank()) {
-            questionPage = questionRepository.findByStudentIdAndSubjectAndType(studentId, subject, "WRONG", pageable);
-        } else {
-            questionPage = questionRepository.findByStudentIdAndType(studentId, "WRONG", pageable);
-        }
+        Page<Question> questionPage = questionRepository.findAll(
+                wrongQuestionsOfStudentSpec(studentId, subject), pageable);
 
-        // 学生姓名回填到 VO（老师端展示该学生的错题列表需要）
-        Map<Long, String> studentNameMap = Map.of(student.getId(), student.getName());
         Map<Long, String> kpNameMap = resolveKpNameMap(questionPage.getContent());
-        List<QuestionVO> list = questionPage.getContent().stream()
-                .map(q -> toVO(q, studentNameMap, Collections.emptyMap(), kpNameMap))
-                .collect(Collectors.toList());
+        List<QuestionVO> list = toVOList(questionPage.getContent(), Collections.emptyMap(), kpNameMap);
+        // 老师端按该学生查看错题时，掌握度/完成状态覆盖为学生的个人进度
+        overlayProgress(list, studentId);
 
         log.info("老师{} 查看学生{}错题: subject={}, 共{}条", teacherId, studentId, subject, questionPage.getTotalElements());
         return QuestionPageVO.builder()
@@ -456,6 +553,8 @@ public class QuestionBankServiceImpl implements QuestionBankService {
             throw new BusinessException(403, "无权删除他人题目");
         }
 
+        questionStudentRepository.deleteByQuestionId(id);
+        questionStudentRepository.flush();
         questionRepository.delete(q);
         log.info("教师{} 删除题目: id={}", teacherId, id);
     }
@@ -468,20 +567,14 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         Student student = checkStudent();
 
         Pageable pageable = PageRequest.of(page - 1, pageSize, Sort.by(Sort.Direction.DESC, "id"));
-        Page<Question> questionPage;
 
-        if (subject != null && !subject.isBlank()) {
-            questionPage = questionRepository.findByStudentIdAndSubjectAndType(
-                    student.getId(), subject, "WRONG", pageable);
-        } else {
-            questionPage = questionRepository.findByStudentIdAndType(
-                    student.getId(), "WRONG", pageable);
-        }
+        Page<Question> questionPage = questionRepository.findAll(
+                wrongQuestionsOfStudentSpec(student.getId(), subject), pageable);
 
         Map<Long, String> kpNameMap = resolveKpNameMap(questionPage.getContent());
-        List<QuestionVO> list = questionPage.getContent().stream()
-                .map(q -> toVO(q, Collections.emptyMap(), Collections.emptyMap(), kpNameMap))
-                .collect(Collectors.toList());
+        List<QuestionVO> list = toVOList(questionPage.getContent(), Collections.emptyMap(), kpNameMap);
+        // 老师上传的错题进度按学生隔离存储，覆盖当前学生的个人进度
+        overlayProgress(list, student.getId());
 
         return QuestionPageVO.builder()
                 .list(list)
@@ -555,9 +648,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         log.info("学生新题查询: subject={}, gradeList={}, 结果={}条", subject, gradeList, questionPage.getTotalElements());
 
         Map<Long, String> kpNameMap = resolveKpNameMap(questionPage.getContent());
-        List<QuestionVO> list = questionPage.getContent().stream()
-                .map(q -> toVO(q, Collections.emptyMap(), Collections.emptyMap(), kpNameMap))
-                .collect(Collectors.toList());
+        List<QuestionVO> list = toVOList(questionPage.getContent(), Collections.emptyMap(), kpNameMap);
         // 共享新题的掌握度/完成状态按学生隔离，覆盖当前学生进度
         overlayProgress(list, student.getId());
 
@@ -577,6 +668,12 @@ public class QuestionBankServiceImpl implements QuestionBankService {
     private Specification<Question> buildTeacherQuestionSpec(String subject, List<Long> kpQuestionIds, String type,
                                                               Long studentId, String gradeLevel, String date,
                                                               String questionType) {
+        // 学生筛选走关联表（兼容存量单列 student_id）：提前批量取题目ID，避免在 lambda 内查库
+        List<Long> studentLinkedQuestionIds = null;
+        if (studentId != null) {
+            studentLinkedQuestionIds = questionStudentRepository.findQuestionIdsByStudentId(studentId);
+        }
+        final List<Long> finalStudentLinkedIds = studentLinkedQuestionIds;
         return (root, query, cb) -> {
             List<Predicate> predicates = new ArrayList<>();
 
@@ -597,9 +694,12 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 predicates.add(cb.equal(root.get("type"), type));
             }
 
-            // 学生筛选
+            // 学生筛选：关联表包含该学生 OR 兼容单列 student_id
             if (studentId != null) {
-                predicates.add(cb.equal(root.get("studentId"), studentId));
+                Predicate linked = finalStudentLinkedIds == null || finalStudentLinkedIds.isEmpty()
+                        ? cb.disjunction()
+                        : root.get("id").in(finalStudentLinkedIds);
+                predicates.add(cb.or(linked, cb.equal(root.get("studentId"), studentId)));
             }
 
             // 年级筛选
@@ -673,12 +773,36 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 .collect(Collectors.joining(","));
     }
 
+    /** 批量转 VO：统一解析关联学生ID与姓名，避免 N+1 */
+    private List<QuestionVO> toVOList(List<Question> questions,
+                                      Map<Long, String> teacherNameMap, Map<Long, String> kpNameMap) {
+        if (questions == null || questions.isEmpty()) return Collections.emptyList();
+        Map<Long, List<Long>> studentIdsMap = loadStudentIdsMap(questions);
+        Set<Long> allStudentIds = studentIdsMap.values().stream()
+                .flatMap(List::stream)
+                .collect(Collectors.toSet());
+        Map<Long, String> studentNameMap = allStudentIds.isEmpty()
+                ? Collections.emptyMap()
+                : studentRepository.findAllById(allStudentIds).stream()
+                        .collect(Collectors.toMap(Student::getId, Student::getName));
+        return questions.stream()
+                .map(q -> toVO(q, studentIdsMap, studentNameMap, teacherNameMap, kpNameMap))
+                .collect(Collectors.toList());
+    }
+
     /** Question → QuestionVO */
-    private QuestionVO toVO(Question q, Map<Long, String> studentNameMap,
+    private QuestionVO toVO(Question q, Map<Long, List<Long>> studentIdsMap,
+                            Map<Long, String> studentNameMap,
                             Map<Long, String> teacherNameMap, Map<Long, String> kpNameMap) {
-        String studentName = q.getStudentId() != null
-                ? studentNameMap.getOrDefault(q.getStudentId(), null)
+        List<Long> studentIds = studentIdsMap.getOrDefault(q.getId(),
+                q.getStudentId() != null ? List.of(q.getStudentId()) : Collections.emptyList());
+        Long firstStudentId = studentIds.isEmpty() ? null : studentIds.get(0);
+        String studentName = firstStudentId != null
+                ? studentNameMap.getOrDefault(firstStudentId, null)
                 : null;
+        List<String> studentNames = studentIds.stream()
+                .map(studentNameMap::get)
+                .collect(Collectors.toList());
         String teacherName = q.getTeacherId() != null
                 ? teacherNameMap.getOrDefault(q.getTeacherId(), null)
                 : null;
@@ -688,8 +812,10 @@ public class QuestionBankServiceImpl implements QuestionBankService {
                 .subject(q.getSubject())
                 .type(q.getType())
                 .source(q.getSource())
-                .studentId(q.getStudentId())
+                .studentId(firstStudentId)
                 .studentName(studentName)
+                .studentIds(new ArrayList<>(studentIds))
+                .studentNames(studentNames)
                 .teacherId(q.getTeacherId())
                 .teacherName(teacherName)
                 .originalImageUrl(q.getOriginalImageUrl())
@@ -744,10 +870,11 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         q.setDiagramImageUrl(imageStorageService.persistIfBase64(getString(body, "diagramImageUrl", ""), "diagram"));
 
         questionRepository.save(q);
+        replaceStudentLinks(q.getId(), List.of(student.getId()));
         log.info("学生 {} 录入错题: id={}, subject={}, title={}", student.getId(), q.getId(), subject,
                 q.getTitle() != null ? q.getTitle().substring(0, Math.min(30, q.getTitle().length())) : "");
 
-        return toVO(q, Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
+        return toVOList(List.of(q), Collections.emptyMap(), Collections.emptyMap()).get(0);
     }
 
     // ==================== 学生掌握度更新 ====================
@@ -760,15 +887,25 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         Question q = questionRepository.findById(questionId)
                 .orElseThrow(() -> new BusinessException(404, "题目不存在"));
 
-        // 越权校验：错题仅本人可改；共享新题(NEW) studentId 为空，进度按学生隔离
-        if (q.getStudentId() != null && !q.getStudentId().equals(student.getId())) {
-            throw new BusinessException(403, "无权操作他人题目");
+        // 越权校验：
+        //  - 学生私有错题(source=STUDENT)：仅本人可改
+        //  - 老师上传错题(source=TEACHER,type=WRONG)：关联学生集合非空且包含当前学生才可改
+        //  - 共享新题(NEW)：任意学生可练
+        if ("STUDENT".equals(q.getSource())) {
+            if (q.getStudentId() != null && !q.getStudentId().equals(student.getId())) {
+                throw new BusinessException(403, "无权操作他人题目");
+            }
+        } else if ("WRONG".equals(q.getType())) {
+            List<Long> associated = loadStudentIds(q);
+            if (associated.isEmpty() || !associated.contains(student.getId())) {
+                throw new BusinessException(403, "无权操作他人题目");
+            }
         }
 
         String mastery = parseMastery(body.get("mastery"));
         Boolean completed = parseCompleted(body.get("completed"));
 
-        if (q.getStudentId() != null) {
+        if ("STUDENT".equals(q.getSource())) {
             // 学生私有错题：进度直接落在题行上（一行一学生，无并发覆盖）
             if (mastery != null) q.setMastery(mastery);
             if (completed != null) q.setCompleted(completed);
@@ -780,7 +917,8 @@ public class QuestionBankServiceImpl implements QuestionBankService {
             log.info("学生更新错题掌握度: questionId={}, mastery={}, completed={}",
                     questionId, q.getMastery(), q.getCompleted());
         } else {
-            // 共享新题：进度写入 student_question_progress，避免多学生互相覆盖
+            // 老师上传的题目（共享新题 / 错题，错题可能多学生）：
+            // 进度写入 student_question_progress，按 (student_id, question_id) 隔离
             StudentQuestionProgress p = studentQuestionProgressRepository
                     .findByStudentIdAndQuestionId(student.getId(), questionId)
                     .orElseGet(() -> StudentQuestionProgress.builder()
@@ -792,8 +930,8 @@ public class QuestionBankServiceImpl implements QuestionBankService {
             if (mastery != null) p.setMastery(mastery);
             if (completed != null) p.setCompleted(completed);
             studentQuestionProgressRepository.save(p);
-            // answer 是共享题的正确答案，学生不得修改，忽略
-            log.info("学生更新共享题进度: questionId={}, studentId={}, mastery={}, completed={}",
+            // answer 是老师上传题目的正确答案，学生不得修改，忽略
+            log.info("学生更新题目进度: questionId={}, studentId={}, mastery={}, completed={}",
                     questionId, student.getId(), p.getMastery(), p.getCompleted());
         }
     }
@@ -865,9 +1003,7 @@ public class QuestionBankServiceImpl implements QuestionBankService {
         List<Question> picked = all.stream().limit(count).collect(Collectors.toList());
 
         Map<Long, String> kpNameMap = resolveKpNameMap(picked);
-        return picked.stream()
-                .map(q -> toVO(q, Collections.emptyMap(), Collections.emptyMap(), kpNameMap))
-                .collect(Collectors.toList());
+        return toVOList(picked, Collections.emptyMap(), kpNameMap);
     }
 
     private String getString(Map<String, Object> body, String key, String defaultValue) {

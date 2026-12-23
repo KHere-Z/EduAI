@@ -14,8 +14,11 @@ public class QuestionUpdateDTO {
     /** 类型：NEW=新题 / WRONG=错题（null/空白=不修改） */
     private String type;
 
-    /** 错题所属学生ID → students.id（仅 WRONG 时有意义） */
+    /** 错题所属学生ID → students.id（旧字段，兼容） */
     private Long studentId;
+
+    /** 错题所属学生ID列表（提供时整体替换归属；null 时沿用旧单值逻辑） */
+    private java.util.List<Long> studentIds;
 
     /** 正确答案 */
     private String answer;

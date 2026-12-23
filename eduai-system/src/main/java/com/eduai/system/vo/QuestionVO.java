@@ -22,6 +22,10 @@ public class QuestionVO {
     private String source;
     private Long studentId;
     private String studentName;
+    /** 关联学生ID列表（错题多学生归属；新题为空数组） */
+    private java.util.List<Long> studentIds;
+    /** 关联学生姓名列表（与 studentIds 顺序一一对应） */
+    private java.util.List<String> studentNames;
     private Long teacherId;
     private String teacherName;
 
